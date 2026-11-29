@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'sound_effects.dart';
+import 'email_auth.dart';
 import 'google_auth.dart';
 import 'quest_motion.dart';
 
@@ -123,7 +124,18 @@ class CloudProgress extends ChangeNotifier {
   static CloudProgress? instance;
   final SharedPreferences prefs;
   final SupabaseClient client;
-  CloudProgress(this.prefs, this.client);
+  late final EmailAuth emailAuth;
+  CloudProgress(this.prefs, this.client) {
+    emailAuth = EmailAuth(client.auth, prefs)..addListener(_emailAuthChanged);
+  }
+  void _emailAuthChanged() {
+    if (emailAuth.recovering) {
+      ready = false;
+      timer?.cancel();
+    }
+    notifyListeners();
+  }
+
   bool ready = false, busy = false, conflict = false, checked = false;
   String? authMessage;
   Future<void>? _preparing;
@@ -133,7 +145,9 @@ class CloudProgress extends ChangeNotifier {
   }
 
   Future<void> ensurePrepared() {
-    if (uid == null || (ready && prefs.getString('cloud.owner') == uid)) {
+    if (emailAuth.recovering ||
+        uid == null ||
+        (ready && prefs.getString('cloud.owner') == uid)) {
       return Future.value();
     }
     return _preparing ??= prepare().whenComplete(() => _preparing = null);
@@ -143,6 +157,9 @@ class CloudProgress extends ChangeNotifier {
   int revision = 0, generation = 0;
   String baseline = '{}';
   Timer? timer;
+  String? get accountEmail => prefs.getString('cloud.owner') == uid
+      ? client.auth.currentUser?.email
+      : null;
   String? get uid => client.auth.currentUser?.id;
   bool get hasLegacy =>
       prefs.getString('cloud.legacy') != null &&
@@ -167,6 +184,7 @@ class CloudProgress extends ChangeNotifier {
   }
 
   Future<void> prepare() async {
+    if (emailAuth.recovering) return;
     authMessage = null;
     ready = false;
     notifyListeners();
@@ -224,7 +242,8 @@ class CloudProgress extends ChangeNotifier {
   }
 
   Future<void> sync({bool restoreUnchanged = false}) async {
-    if (busy ||
+    if (emailAuth.recovering ||
+        busy ||
         uid == null ||
         prefs.getString('cloud.owner') != uid ||
         conflict) {
@@ -379,6 +398,8 @@ class CloudProgress extends ChangeNotifier {
   @override
   void dispose() {
     timer?.cancel();
+    emailAuth.removeListener(_emailAuthChanged);
+    emailAuth.dispose();
     super.dispose();
   }
 }
@@ -397,7 +418,9 @@ class _CloudGateState extends State<CloudGate> {
   void initState() {
     super.initState();
     sub = cloud.client.auth.onAuthStateChange.listen((state) {
-      if (state.session != null) {
+      if (state.session != null &&
+          state.event != AuthChangeEvent.passwordRecovery &&
+          !cloud.emailAuth.recovering) {
         unawaited(prepareSession());
       }
       if (mounted) setState(() {});
@@ -429,6 +452,10 @@ class _CloudGateState extends State<CloudGate> {
   Widget build(BuildContext context) => AnimatedBuilder(
       animation: cloud,
       builder: (context, _) {
+        if (cloud.emailAuth.recovering) {
+          return RecoveryPasswordPage(
+              service: cloud.emailAuth, onSaved: prepareSession);
+        }
         if (cloud.uid == null) return const CloudLogin();
         if (!cloud.ready || cloud.prefs.getString('cloud.owner') != cloud.uid) {
           return Scaffold(
@@ -477,8 +504,9 @@ class CloudLogin extends StatefulWidget {
 class _CloudLoginState extends State<CloudLogin> {
   final email = TextEditingController(), password = TextEditingController();
   final form = GlobalKey<FormState>();
-  bool signup = false, busy = false, hidden = true;
+  bool signup = false, busy = false, hidden = true, googleFeedback = false;
   String? message;
+  bool? emailRequest;
   @override
   void dispose() {
     email.dispose();
@@ -488,18 +516,24 @@ class _CloudLoginState extends State<CloudLogin> {
 
   Future<void> submit() async {
     if (!form.currentState!.validate()) return;
-    setState(() => busy = true);
+    setState(() {
+      busy = true;
+      message = null;
+      googleFeedback = false;
+    });
     final cloud = CloudProgress.instance!;
     cloud.ready = false;
     cloud.authMessage = null;
     try {
       if (signup) {
-        final response = await cloud.client.auth
-            .signUp(email: email.text.trim(), password: password.text);
+        final response = await cloud.client.auth.signUp(
+            email: email.text.trim(),
+            password: password.text,
+            emailRedirectTo: emailAuthRedirect);
         if (response.session == null) {
           if (mounted) {
             setState(() => message =
-                'Check your email to confirm your account, then return here and sign in.');
+                'If your account needs confirmation, check your Inbox, Spam or Junk folder for the confirmation email, then return here and sign in.');
           }
           return;
         }
@@ -520,19 +554,29 @@ class _CloudLoginState extends State<CloudLogin> {
     }
   }
 
-  Future<void> googleSignIn() async {
+  Future<void> googleSignIn({bool useBrowser = false}) async {
     setState(() {
+      googleFeedback = true;
       busy = true;
       message = null;
     });
     CloudProgress.instance?.authMessage = null;
     try {
       final launched = await (widget.googleSignIn?.call() ??
-          GoogleAuth.start(CloudProgress.instance!.client));
-      if (mounted) {
-        setState(() => message = launched
-            ? 'Finish signing in in your browser. If you cancelled, you can try again.'
-            : 'Could not open your browser. Please try again.');
+          GoogleAuth.start(CloudProgress.instance!.client,
+              forceBrowser: useBrowser));
+      final cloud = CloudProgress.instance;
+      if (cloud?.client.auth.currentSession != null) {
+        await cloud!.ensurePrepared();
+      } else if (mounted) {
+        final native = !useBrowser &&
+            GoogleAuth.usesNativeAndroid &&
+            widget.googleSignIn == null;
+        setState(() => message = native
+            ? 'Sign-in was not completed. Try again or use browser sign-in instead.'
+            : launched
+                ? 'Finish signing in in your browser. If you cancelled, you can try again.'
+                : 'Could not open your browser. Please try again.');
       }
     } on AuthException catch (error) {
       if (mounted) {
@@ -551,156 +595,193 @@ class _CloudLoginState extends State<CloudLogin> {
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-      body: QuestEntrance(
-          child: SafeArea(
-              child: Center(
-                  child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 460),
-                      child: Form(
-                          key: form,
-                          child: ListView(
-                              shrinkWrap: true,
-                              padding: const EdgeInsets.all(28),
-                              children: [
-                                const Icon(Icons.school_rounded,
-                                    size: 68, color: Color(0xFF419500)),
-                                const SizedBox(height: 20),
-                                Text('LearnCodz',
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .headlineLarge,
-                                    textAlign: TextAlign.center),
-                                const SizedBox(height: 12),
-                                Text(
-                                    signup
-                                        ? 'Create your learning account'
-                                        : 'Welcome back, coder',
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .headlineSmall,
-                                    textAlign: TextAlign.center),
-                                const SizedBox(height: 12),
-                                const Text(
-                                    'Keep your lessons, progress and code drafts backed up across devices.',
-                                    textAlign: TextAlign.center),
-                                const SizedBox(height: 24),
-                                QuestPress(
-                                    child: OutlinedButton.icon(
-                                        icon: SizedBox(
-                                            width: 32,
-                                            height: 32,
-                                            child: AnimatedSwitcher(
-                                                duration: Duration(
-                                                    milliseconds:
-                                                        MediaQuery.disableAnimationsOf(context)
-                                                            ? 0
-                                                            : 180),
-                                                child: busy
-                                                    ? SizedBox(
-                                                        key: const ValueKey(
-                                                            'loading'),
-                                                        width: 20,
-                                                        height: 20,
-                                                        child: MediaQuery.disableAnimationsOf(context)
-                                                            ? const Icon(Icons.hourglass_top,
-                                                                size: 20)
-                                                            : const CircularProgressIndicator(
-                                                                strokeWidth: 2))
-                                                    : Image.asset(
-                                                        'assets/branding/google_g.png',
-                                                        key:
-                                                            const ValueKey('google'),
-                                                        width: 32,
-                                                        height: 32,
-                                                        excludeFromSemantics: true))),
-                                        onPressed: busy ? null : googleSignIn,
-                                        style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(52), foregroundColor: const Color(0xFF1F1F1F), backgroundColor: Colors.white, side: const BorderSide(color: Color(0xFF747775))),
-                                        label: const Text('Continue with Google'))),
-                                const Padding(
-                                    padding: EdgeInsets.symmetric(vertical: 12),
-                                    child: Text('or use your email',
-                                        textAlign: TextAlign.center,
-                                        style: TextStyle(
-                                            fontSize: 12,
-                                            color: Colors.black54))),
-                                TextFormField(
-                                    controller: email,
-                                    enabled: !busy,
-                                    keyboardType: TextInputType.emailAddress,
-                                    autofillHints: const [AutofillHints.email],
-                                    decoration: const InputDecoration(
-                                        labelText: 'Email',
-                                        prefixIcon: Icon(Icons.mail_outline),
-                                        border: OutlineInputBorder()),
-                                    validator: (v) =>
-                                        RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$')
-                                                .hasMatch(v?.trim() ?? '')
-                                            ? null
-                                            : 'Enter a valid email.'),
-                                const SizedBox(height: 16),
-                                TextFormField(
-                                    controller: password,
-                                    enabled: !busy,
-                                    obscureText: hidden,
-                                    autofillHints: [
+  Widget build(BuildContext context) {
+    if (emailRequest != null) {
+      return AuthEmailRequest(
+          service: CloudProgress.instance!.emailAuth,
+          reset: emailRequest!,
+          initialEmail: email.text.trim(),
+          onBack: () => setState(() => emailRequest = null));
+    }
+    return Scaffold(
+        body: QuestEntrance(
+            child: SafeArea(
+                child: Center(
+                    child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 460),
+                        child: Form(
+                            key: form,
+                            child: ListView(
+                                shrinkWrap: true,
+                                padding: const EdgeInsets.all(28),
+                                children: [
+                                  const Icon(Icons.school_rounded,
+                                      size: 68, color: Color(0xFF419500)),
+                                  const SizedBox(height: 20),
+                                  Text('LearnCodz',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .headlineLarge,
+                                      textAlign: TextAlign.center),
+                                  const SizedBox(height: 12),
+                                  Text(
                                       signup
-                                          ? AutofillHints.newPassword
-                                          : AutofillHints.password
-                                    ],
-                                    decoration: InputDecoration(
-                                        labelText: 'Password',
-                                        prefixIcon:
-                                            const Icon(Icons.lock_outline),
-                                        border: const OutlineInputBorder(),
-                                        suffixIcon: IconButton(
-                                            onPressed: () => setState(
-                                                () => hidden = !hidden),
-                                            icon: Icon(hidden
-                                                ? Icons.visibility_outlined
-                                                : Icons
-                                                    .visibility_off_outlined))),
-                                    validator: (v) => (v ?? '').length <
-                                            (signup ? 8 : 1)
-                                        ? 'Enter ${signup ? 'at least 8 characters' : 'your password'}.'
-                                        : null),
-                                const SizedBox(height: 22),
-                                QuestPress(
-                                    child: FilledButton(
-                                        onPressed: busy ? null : submit,
-                                        child: Text(busy
-                                            ? 'Connecting...'
-                                            : signup
-                                                ? 'Create account'
-                                                : 'Sign in'))),
-                                TextButton(
-                                    onPressed: busy
-                                        ? null
-                                        : () => setState(() {
-                                              signup = !signup;
-                                              message = null;
-                                            }),
-                                    child: Text(signup
-                                        ? 'Already registered? Sign in'
-                                        : 'New here? Create an account')),
-                                if (CloudProgress.instance?.authMessage != null)
-                                  Padding(
-                                      padding: const EdgeInsets.all(8),
-                                      child: Text(CloudProgress
-                                          .instance!.authMessage!)),
-                                if (message != null)
-                                  Padding(
-                                      padding: const EdgeInsets.all(8),
-                                      child: QuestEntrance(
-                                          key: ValueKey(message),
-                                          child: Text(message!,
-                                              textAlign: TextAlign.center))),
-                                const Text(
-                                    'Internet is needed to sign in. Once signed in, learning works offline and backup retries when connected.',
-                                    style: TextStyle(
-                                        fontSize: 12, color: Colors.black54),
-                                    textAlign: TextAlign.center),
-                              ])))))));
+                                          ? 'Create your learning account'
+                                          : 'Welcome back, coder',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .headlineSmall,
+                                      textAlign: TextAlign.center),
+                                  const SizedBox(height: 12),
+                                  const Text(
+                                      'Keep your lessons, progress and code drafts backed up across devices.',
+                                      textAlign: TextAlign.center),
+                                  const SizedBox(height: 24),
+                                  QuestPress(
+                                      child: OutlinedButton.icon(
+                                          icon: SizedBox(
+                                              width: 32,
+                                              height: 32,
+                                              child: AnimatedSwitcher(
+                                                  duration: Duration(
+                                                      milliseconds:
+                                                          MediaQuery.disableAnimationsOf(context)
+                                                              ? 0
+                                                              : 180),
+                                                  child: busy
+                                                      ? SizedBox(
+                                                          key: const ValueKey(
+                                                              'loading'),
+                                                          width: 20,
+                                                          height: 20,
+                                                          child: MediaQuery.disableAnimationsOf(context)
+                                                              ? const Icon(Icons.hourglass_top,
+                                                                  size: 20)
+                                                              : const CircularProgressIndicator(
+                                                                  strokeWidth:
+                                                                      2))
+                                                      : Image.asset(
+                                                          'assets/branding/google_g.png',
+                                                          key: const ValueKey('google'),
+                                                          width: 32,
+                                                          height: 32,
+                                                          excludeFromSemantics: true))),
+                                          onPressed: busy ? null : () => googleSignIn(),
+                                          style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(52), foregroundColor: const Color(0xFF1F1F1F), backgroundColor: Colors.white, side: const BorderSide(color: Color(0xFF747775))),
+                                          label: const Text('Continue with Google'))),
+                                  const Padding(
+                                      padding:
+                                          EdgeInsets.symmetric(vertical: 12),
+                                      child: Text('or use your email',
+                                          textAlign: TextAlign.center,
+                                          style: TextStyle(
+                                              fontSize: 12,
+                                              color: Colors.black54))),
+                                  TextFormField(
+                                      controller: email,
+                                      enabled: !busy,
+                                      keyboardType: TextInputType.emailAddress,
+                                      autofillHints: const [
+                                        AutofillHints.email
+                                      ],
+                                      decoration: const InputDecoration(
+                                          labelText: 'Email',
+                                          prefixIcon: Icon(Icons.mail_outline),
+                                          border: OutlineInputBorder()),
+                                      validator: (v) =>
+                                          RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$')
+                                                  .hasMatch(v?.trim() ?? '')
+                                              ? null
+                                              : 'Enter a valid email.'),
+                                  const SizedBox(height: 16),
+                                  TextFormField(
+                                      controller: password,
+                                      enabled: !busy,
+                                      obscureText: hidden,
+                                      autofillHints: [
+                                        signup
+                                            ? AutofillHints.newPassword
+                                            : AutofillHints.password
+                                      ],
+                                      decoration: InputDecoration(
+                                          labelText: 'Password',
+                                          prefixIcon:
+                                              const Icon(Icons.lock_outline),
+                                          border: const OutlineInputBorder(),
+                                          suffixIcon: IconButton(
+                                              onPressed: () => setState(
+                                                  () => hidden = !hidden),
+                                              icon: Icon(hidden
+                                                  ? Icons.visibility_outlined
+                                                  : Icons
+                                                      .visibility_off_outlined))),
+                                      validator: (v) => (v ?? '').length <
+                                              (signup ? 8 : 1)
+                                          ? 'Enter ${signup ? 'at least 8 characters' : 'your password'}.'
+                                          : null),
+                                  if (!signup)
+                                    TextButton(
+                                        onPressed: busy
+                                            ? null
+                                            : () => setState(
+                                                () => emailRequest = true),
+                                        child: const Text('Forgot password?')),
+                                  TextButton(
+                                      onPressed: busy
+                                          ? null
+                                          : () => setState(
+                                              () => emailRequest = false),
+                                      child: const Text(
+                                          'Resend confirmation email')),
+                                  const SizedBox(height: 22),
+                                  QuestPress(
+                                      child: FilledButton(
+                                          onPressed: busy ? null : submit,
+                                          child: Text(busy
+                                              ? 'Connecting...'
+                                              : signup
+                                                  ? 'Create account'
+                                                  : 'Sign in'))),
+                                  TextButton(
+                                      onPressed: busy
+                                          ? null
+                                          : () => setState(() {
+                                                signup = !signup;
+                                                message = null;
+                                              }),
+                                      child: Text(signup
+                                          ? 'Already registered? Sign in'
+                                          : 'New here? Create an account')),
+                                  if (CloudProgress.instance?.authMessage !=
+                                      null)
+                                    Padding(
+                                        padding: const EdgeInsets.all(8),
+                                        child: Text(CloudProgress
+                                            .instance!.authMessage!)),
+                                  if (message != null)
+                                    Padding(
+                                        padding: const EdgeInsets.all(8),
+                                        child: QuestEntrance(
+                                            key: ValueKey(message),
+                                            child: Text(message!,
+                                                textAlign: TextAlign.center))),
+                                  if (googleFeedback &&
+                                      message != null &&
+                                      GoogleAuth.usesNativeAndroid)
+                                    TextButton(
+                                        onPressed: busy
+                                            ? null
+                                            : () =>
+                                                googleSignIn(useBrowser: true),
+                                        child: const Text(
+                                            'Use browser sign-in instead')),
+                                  const Text(
+                                      'Internet is needed to sign in. Once signed in, learning works offline and backup retries when connected.',
+                                      style: TextStyle(
+                                          fontSize: 12, color: Colors.black54),
+                                      textAlign: TextAlign.center),
+                                ])))))));
+  }
 }
 
 class CloudAccountCard extends StatelessWidget {
@@ -763,7 +844,7 @@ class CloudAccountCard extends StatelessWidget {
                                       if (await confirm(
                                           context,
                                           'Import previous offline progress?',
-                                          'This replaces this account’s current local progress with the progress saved before cloud accounts were added.')) {
+                                          'This replaces this accountâ€™s current local progress with the progress saved before cloud accounts were added.')) {
                                         await cloud.importLegacy();
                                       }
                                     },

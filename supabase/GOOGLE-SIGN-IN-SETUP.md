@@ -58,3 +58,40 @@ https://supabase.com/docs/guides/auth/social-sign-in/auth-google
 https://supabase.com/docs/reference/dart/auth-signinwithoauth
 https://supabase.com/docs/guides/auth/native-mobile-deep-linking
 https://docs.flutter.dev/ui/navigation/deep-linking
+
+
+## Android native sign in added in 1.0.14
+
+Android uses google_sign_in 7.1.1 and Credential Manager; other supported platforms
+keep the existing browser OAuth flow. The public Web client ID is configured in
+lib/backend_config.dart as the server client ID. No client secret belongs in Dart.
+Google tokens are exchanged with the same Supabase Google provider using
+signInWithIdToken, and the existing CloudGate/account preparation handles progress.
+The app requests email/profile access only. Cancelling never creates a session.
+If the native flow fails, the login page offers Use browser sign-in instead.
+
+Google Cloud must contain an Android client for com.learncodz.app with the SHA-1
+of the certificate signing the installed application. Play installs use the Play
+App Signing certificate, not the upload certificate. Additional certificates need
+additional Android client registration for locally signed/debug builds as needed.
+Keep the Web client in Supabase's Google provider settings; do not replace it with
+the Android client or disable nonce checking as a troubleshooting shortcut.
+If Google Cloud Audience remains Testing, use an authorized Google test account.
+
+Validate the new bundle first on Internal testing. Install it through Google Play,
+then sign out and test the native account chooser, cancellation, retries, account
+switching, profile defaults and saved progress. Local unit tests use mocked Google
+tokens and Supabase HTTP responses, and do not verify your remote SHA-1 setup.
+
+
+### Sign-in adjustment in 1.0.15
+
+Native Android now exchanges only Credential Manager's signed ID token with
+Supabase, following the direct Android ID-token flow. It does not call
+GoogleSignInAccount.authorizationClient or request a separate Google API access
+token. The extra pre-login Google sign-out call has also been removed.
+The server still verifies the Google token; no nonce or audience checks were
+disabled. A plugin-level regression fails on unexpected authorization/sign-out
+calls and verifies the Supabase token exchange. This is a candidate correction
+for the developer's reported cancellation after choosing an account in 1.0.14.
+Physical-device confirmation through Google Play is still required.

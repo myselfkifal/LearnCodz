@@ -1,4 +1,5 @@
 import 'polished_panels.dart';
+import 'cloud_progress.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -314,7 +315,9 @@ class _ProfilePageState extends State<ProfilePage> {
     name = TextEditingController(
         text: widget.prefs.getString('profileName') ?? '');
     email = TextEditingController(
-        text: widget.prefs.getString('profileEmail') ?? '');
+        text: (widget.prefs.getString('profileEmail') ?? '').trim().isNotEmpty
+            ? widget.prefs.getString('profileEmail')!
+            : CloudProgress.instance?.accountEmail ?? '');
     avatar = widget.prefs.getInt('avatar') ?? 2;
   }
 

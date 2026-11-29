@@ -1,10 +1,10 @@
 # LearnCodz
 
-## Current release: 1.0.11 (build 12)
+## Current release: 1.0.16 (build 17)
 
-Includes an immediate startup screen while storage and authentication initialize, removal of the second timed splash, an Android launch logo, and deliberate pull-to-refresh gestures that ignore accidental touches. Also includes the redesigned learning screens, coding missions, smart review, achievements, bundled animations and expanded quizzes.
+Includes Forgot Password, resend confirmation with a request cooldown, Inbox/Spam/Junk guidance, explicit mobile email redirects, and a recovery screen that stays ahead of the dashboard until the password is saved or recovery is cancelled. Google sign-in fills blank profile information, with an email fallback in the profile editor. Branded confirmation and reset templates are in `supabase/email-templates`; apply them separately in Supabase using `supabase/EMAIL-AUTH-SETUP.md`.
 
-Validation: Android release build and APK signature/package/asset checks passed; 21 startup, account and mission tests passed; code analysis reported no issues. Physical phone startup timing still needs device testing. APKs and local caches are excluded from this source repository.
+Validation: 26 authentication, startup, Google sign-in and account-isolation tests passed; the updated phone login golden passed; code analysis reported no issues. Confirmation email delivery and email/password sign-in have been tested by the owner. The new reset flow still needs a real inbox and phone test after installing this release. APKs, AABs, signing credentials, symbols and local caches are excluded from this source repository.
 
 A playful, single-user Flutter programming tutor by **Zulkifal Khan & Jamal Akbar Khan**.
 
